@@ -1,0 +1,31 @@
+# Keil MDK-ARM build output
+**/MDK-Project/Output/
+**/MDK-Project/DebugConfig/
+**/MDK-Project/RTE/
+
+# Keil build artifacts
+*.o
+*.d
+*.crf
+*.axf
+*.hex
+*.bin
+*.map
+*.lst
+*.htm
+*.dep
+*.lnp
+*.sct
+*.iex
+*.bak
+*.build_log.htm
+
+# Keil user-specific GUI / options (machine-local)
+*.uvguix.*
+*.uvoptx
+
+# Logs
+*.log
+
+# Claude local settings
+**/.claude/settings.local.json

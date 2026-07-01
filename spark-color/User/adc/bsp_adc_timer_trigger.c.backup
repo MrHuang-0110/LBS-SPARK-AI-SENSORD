@@ -1,0 +1,258 @@
+/**
+  ******************************************************************************
+  * @file     bsp_adc_timer_trigger.c
+  * @author   embedfire
+  * @version  V1.0
+  * @date     2026-01-04
+  * @brief    ADC Timer Trigger with Interrupt for Gray Sensor
+  *           Uses TIM1 to trigger ADC at 1kHz, interrupt for data reading
+  ******************************************************************************
+  * @attention
+  *
+  * ʵ��ƽ̨��Ұ�� ebf_py32f002b PY32������
+  * ��̳      ��http://www.firebbs.cn
+  * ����      ��https://embedfire.com/
+  * �Ա�      ��https://yehuosm.tmall.com/
+  *
+  ******************************************************************************
+  */
+#include "adc/bsp_adc_timer_trigger.h"
+#include "main.h"
+
+/* Global variables */
+ADC_HandleTypeDef hadc;
+TIM_HandleTypeDef htim1;
+
+volatile uint16_t adc_raw_value = 0;
+volatile uint16_t adc_filtered_value = 0;
+volatile uint8_t line_detection_result = 0;
+volatile uint8_t adc_data_ready = 0;
+
+/* Filter buffer */
+static uint16_t adc_filter_buffer[ADC_FILTER_SAMPLES] = {0};
+static uint8_t filter_index = 0;
+static uint32_t filter_sum = 0;
+
+/* Threshold */
+static uint16_t line_threshold = LINE_DETECTION_THRESHOLD;
+
+/**
+  * @brief  Initializes TIM1 for ADC triggering at 1kHz
+  * @note   TIM1 configured to generate TRGO event on update
+  *         Clock: 24MHz, Prescaler: 24-1 => 1MHz, Period: 1000-1 => 1ms
+  */
+void Bsp_TIM1_Init(void)
+{
+    TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+    TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+    /* Enable TIM1 clock */
+    __HAL_RCC_TIM1_CLK_ENABLE();
+
+    /* Configure TIM1 */
+    htim1.Instance = TIM1;
+    htim1.Init.Prescaler = 24 - 1;                 /* 24MHz / 24 = 1MHz */
+    htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim1.Init.Period = 1000 - 1;                  /* 1000 counts = 1ms */
+    htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim1.Init.RepetitionCounter = 0;
+    htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+
+    /* Configure clock source */
+    sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+
+    /* Configure TRGO to trigger on update event */
+    sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
+    sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+    if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+}
+
+/**
+  * @brief  Initializes ADC with timer trigger and interrupt
+  * @note   ADC channel 3 (PA6) used for gray sensor
+  */
+void Bsp_ADC_TimerTrigger_Init(void)
+{
+    ADC_ChannelConfTypeDef sConfig = {0};
+
+    /* Enable ADC clock */
+    __HAL_RCC_ADC_CLK_ENABLE();
+
+    /* Configure ADC */
+    hadc.Instance = ADC1;
+    hadc.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV1;
+    hadc.Init.Resolution = ADC_RESOLUTION_12B;
+    hadc.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc.Init.ScanConvMode = ADC_SCAN_DIRECTION_FORWARD;
+    hadc.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    hadc.Init.LowPowerAutoWait = DISABLE;
+    hadc.Init.ContinuousConvMode = DISABLE;           /* Disable continuous, use external trigger */
+    hadc.Init.DiscontinuousConvMode = DISABLE;
+    hadc.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T1_TRGO;  /* TIM1 TRGO */
+    hadc.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+    hadc.Init.DMAContinuousRequests = DISABLE;        /* No DMA */
+    hadc.Init.Overrun = ADC_OVR_DATA_OVERWRITTEN;
+    hadc.Init.SamplingTimeCommon = ADC_SAMPLETIME_5CYCLES_5;
+    if (HAL_ADC_Init(&hadc) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+
+    /* Configure ADC channel */
+    sConfig.Channel = ADC_CHANNEL_3;                  /* PA6 */
+    sConfig.Rank = ADC_RANK_CHANNEL_NUMBER;
+    sConfig.SamplingTime = ADC_SAMPLETIME_5CYCLES_5;
+    if (HAL_ADC_ConfigChannel(&hadc, &sConfig) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+
+    /* Configure ADC interrupt */
+    HAL_NVIC_SetPriority(ADC_COMP_IRQn, 3, 0);
+    HAL_NVIC_EnableIRQ(ADC_COMP_IRQn);
+
+    /* Start ADC with interrupt */
+    if (HAL_ADC_Start_IT(&hadc) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+
+    /* Start TIM1 to trigger ADC */
+    if (HAL_TIM_Base_Start(&htim1) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+
+    /* Perform ADC calibration */
+    if (HAL_ADCEx_Calibration_Start(&hadc) != HAL_OK)
+    {
+        APP_ErrorHandler();
+    }
+}
+
+/**
+  * @brief  ADC conversion complete callback
+  * @param  hadc: ADC handle
+  * @note   Lightweight interrupt handler - only sets flag and saves raw value
+  */
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
+{
+    /* Read ADC value and set ready flag */
+    adc_raw_value = HAL_ADC_GetValue(hadc);
+    adc_data_ready = 1;
+}
+
+/**
+  * @brief  Get raw ADC value
+  * @return Raw ADC value (12-bit)
+  */
+uint16_t ADC_GetRawValue(void)
+{
+    return adc_raw_value;
+}
+
+/**
+  * @brief  Get filtered ADC value and update line detection
+  * @return Filtered ADC value
+  * @note   This function should be called from main loop
+  */
+uint16_t ADC_GetFilteredValue(void)
+{
+    if (adc_data_ready)
+    {
+        adc_data_ready = 0;
+
+        /* Update filter buffer */
+        filter_sum -= adc_filter_buffer[filter_index];
+        adc_filter_buffer[filter_index] = adc_raw_value;
+        filter_sum += adc_raw_value;
+        filter_index = (filter_index + 1) % ADC_FILTER_SAMPLES;
+
+        /* Calculate filtered value */
+        adc_filtered_value = filter_sum / ADC_FILTER_SAMPLES;
+
+        /* Update line detection */
+        if (adc_filtered_value < line_threshold)
+        {
+            line_detection_result = 1;    /* Black line */
+        }
+        else
+        {
+            line_detection_result = 0;    /* White surface */
+        }
+    }
+
+    return adc_filtered_value;
+}
+
+/**
+  * @brief  Get line detection result based on threshold
+  * @return 0: white surface, 1: black line
+  */
+uint8_t ADC_GetLineDetection(void)
+{
+    return line_detection_result;
+}
+
+/**
+  * @brief  Update line detection threshold
+  * @param  new_threshold: new threshold value
+  */
+void ADC_UpdateThreshold(uint16_t new_threshold)
+{
+    line_threshold = new_threshold;
+}
+
+/**
+  * @brief  ADC MSP initialization
+  */
+void HAL_ADC_MspInit(ADC_HandleTypeDef* hadc)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    if(hadc->Instance == ADC1)
+    {
+        /* Enable GPIO clock */
+        __HAL_RCC_GPIOA_CLK_ENABLE();
+
+        /* Configure PA6 as analog input */
+        GPIO_InitStruct.Pin = GPIO_PIN_6;
+        GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+        GPIO_InitStruct.Pull = GPIO_NOPULL;
+        HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+        /* Enable ADC interrupt */
+        HAL_NVIC_SetPriority(ADC_COMP_IRQn, 3, 0);
+        HAL_NVIC_EnableIRQ(ADC_COMP_IRQn);
+    }
+}
+
+/**
+  * @brief  ADC interrupt handler
+  */
+void ADC_COMP_IRQHandler(void)
+{
+    HAL_ADC_IRQHandler(&hadc);
+}
+
+/**
+  * @brief  TIM MSP initialization
+  */
+void HAL_TIM_Base_MspInit(TIM_HandleTypeDef* htim)
+{
+    if(htim->Instance == TIM1)
+    {
+        /* TIM1 clock already enabled in Bsp_TIM1_Init */
+    }
+}
